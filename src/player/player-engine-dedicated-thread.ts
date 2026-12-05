@@ -212,7 +212,8 @@ class PlayerEngineDedicatedThread implements PlayerEngine {
         this._seeking_handler = new SeekingHandler(
             this._config,
             this._media_element!,
-            this._onRequiredUnbufferedSeek.bind(this)
+            this._onRequiredUnbufferedSeek.bind(this),
+            () => this._startup_stall_jumper?.notifyUserSeek()
         );
 
         this._loading_controller = new LoadingController(
@@ -281,6 +282,7 @@ class PlayerEngineDedicatedThread implements PlayerEngine {
     }
 
     public seek(seconds: number): void {
+        this._startup_stall_jumper?.notifyUserSeek(seconds);
         if (this._media_element && this._seeking_handler) {
             this._seeking_handler.seek(seconds);
         } else {
@@ -318,6 +320,7 @@ class PlayerEngineDedicatedThread implements PlayerEngine {
 
     private _onMediaLoadedMetadata(e: any): void {
         if (this._pending_seek_time != null) {
+            this._startup_stall_jumper?.notifyUserSeek(this._pending_seek_time);
             this._seeking_handler!.seek(this._pending_seek_time);
             this._pending_seek_time = null;
         }

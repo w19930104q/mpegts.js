@@ -28,9 +28,11 @@ class SeekingHandler {
     private _media_element: HTMLMediaElement;
     private _always_seek_keyframe: boolean = false;
     private _on_unbuffered_seek: (milliseconds: number) => void;
+    private _on_user_seek: ((seconds: number) => void) | null = null;
 
     private _request_set_current_time: boolean = false;
     private _seek_request_record_clocktime: number | null = null;
+    private _poll_timer: number | null = null;
     private _idr_sample_list: IDRSampleList = new IDRSampleList();
 
     private e?: any = null;
@@ -38,11 +40,13 @@ class SeekingHandler {
     public constructor(
         config: any,
         media_element: HTMLMediaElement,
-        on_unbuffered_seek: (milliseconds: number) => void
+        on_unbuffered_seek: (milliseconds: number) => void,
+        on_user_seek?: (seconds: number) => void
     ) {
         this._config = config;
         this._media_element = media_element;
         this._on_unbuffered_seek = on_unbuffered_seek;
+        this._on_user_seek = on_user_seek ?? null;
 
         this.e = {
             onMediaSeeking: this._onMediaSeeking.bind(this),
@@ -60,6 +64,12 @@ class SeekingHandler {
     public destroy(): void {
         this._idr_sample_list.clear();
         this._idr_sample_list = null!;
+        if (this._poll_timer !== null) {
+            window.clearTimeout(this._poll_timer);
+            this._poll_timer = null;
+        }
+        this._seek_request_record_clocktime = null;
+        this._on_user_seek = null;
         this._media_element.removeEventListener('seeking', this.e.onMediaSeeking);
         this._media_element = null!;
         this._on_unbuffered_seek = null!;
@@ -118,6 +128,8 @@ class SeekingHandler {
             return;
         }
 
+        this._on_user_seek?.(this._media_element.currentTime);
+
         let target: number = this._media_element.currentTime;
         const buffered: TimeRanges = this._media_element.buffered;
 
@@ -147,11 +159,12 @@ class SeekingHandler {
         // else: Prepare for unbuffered seeking
         // Defer the unbuffered seeking since the seeking bar maybe still being draged
         this._seek_request_record_clocktime = SeekingHandler._getClockTime();
-        window.setTimeout(this._pollAndApplyUnbufferedSeek.bind(this), 50);
+        this._poll_timer = window.setTimeout(this._pollAndApplyUnbufferedSeek.bind(this), 50);
 
     }
 
     private _pollAndApplyUnbufferedSeek(): void {
+        this._poll_timer = null;
         if (this._seek_request_record_clocktime == null) {
             return;
         }
@@ -169,7 +182,7 @@ class SeekingHandler {
                 }
             }
         } else {
-            window.setTimeout(this._pollAndApplyUnbufferedSeek.bind(this), 50);
+            this._poll_timer = window.setTimeout(this._pollAndApplyUnbufferedSeek.bind(this), 50);
         }
     }
 
