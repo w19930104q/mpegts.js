@@ -83,6 +83,10 @@ class TransmuxingController {
 
         this._pendingSeekTime = null;
         this._pendingResolveSeekPoint = null;
+        this._ioGeneration = 0;
+        this._currentIOGeneration = 0;
+        // Set only while a demuxer callback is synchronously parsing an IO chunk.
+        this._activeIOGeneration = 0;
 
         this._statisticsReporter = null;
     }
@@ -127,6 +131,8 @@ class TransmuxingController {
     _loadSegment(segmentIndex, optionalFrom) {
         this._currentSegmentIndex = segmentIndex;
         const dataSource = this._mediaDataSource.segments[segmentIndex];
+        const ioGeneration = ++this._ioGeneration;
+        this._currentIOGeneration = ioGeneration;
 
         const ioctl = this._ioctl = new IOController(dataSource, this._config, segmentIndex);
         ioctl.onError = this._onIOException.bind(this);
@@ -136,9 +142,11 @@ class TransmuxingController {
         ioctl.onRecoveredEarlyEof = this._onIORecoveredEarlyEof.bind(this);
 
         if (optionalFrom) {
-            this._demuxer.bindDataSource(this._ioctl);
+            this._bindDemuxerDataSource(this._ioctl, ioGeneration);
         } else {
-            ioctl.onDataArrival = this._onInitChunkArrival.bind(this);
+            ioctl.onDataArrival = this._makeGenerationAwareCallback((data, byteStart) => {
+                return this._onInitChunkArrival(data, byteStart, ioGeneration);
+            }, ioGeneration);
         }
 
         ioctl.open(optionalFrom);
@@ -186,8 +194,12 @@ class TransmuxingController {
                 // wait for the metadata loaded, then seek to expected position
                 this._pendingSeekTime = milliseconds;
             } else {
+                const ioGeneration = ++this._ioGeneration;
+                this._currentIOGeneration = ioGeneration;
                 const keyframe = segmentInfo.getNearestKeyframe(milliseconds);
                 this._remuxer.seek(keyframe.milliseconds);
+                this._resetDemuxerParseState();
+                this._bindDemuxerDataSource(this._ioctl, ioGeneration);
                 this._ioctl.seek(keyframe.fileposition);
                 // Will be resolved in _onRemuxerMediaSegmentArrival()
                 this._pendingResolveSeekPoint = keyframe.milliseconds;
@@ -199,6 +211,8 @@ class TransmuxingController {
             if (targetSegmentInfo == undefined) {
                 // target segment hasn't been loaded. We need metadata then seek to expected time
                 this._pendingSeekTime = milliseconds;
+                const ioGeneration = ++this._ioGeneration;
+                this._currentIOGeneration = ioGeneration;
                 this._internalAbort();
                 this._remuxer.seek();
                 this._remuxer.insertDiscontinuity();
@@ -206,12 +220,16 @@ class TransmuxingController {
                 // Here we wait for the metadata loaded, then seek to expected position
             } else {
                 // We have target segment's metadata, direct seek to target position
+                const ioGeneration = ++this._ioGeneration;
+                this._currentIOGeneration = ioGeneration;
                 const keyframe = targetSegmentInfo.getNearestKeyframe(milliseconds);
                 this._internalAbort();
                 this._remuxer.seek(milliseconds);
                 this._remuxer.insertDiscontinuity();
                 this._demuxer.resetMediaInfo();
+                this._resetDemuxerParseState();
                 this._demuxer.timestampBase = this._mediaDataSource.segments[targetSegmentIndex].timestampBase;
+                this._bindDemuxerDataSource(this._ioctl, ioGeneration);
                 this._loadSegment(targetSegmentIndex, keyframe.fileposition);
                 this._pendingResolveSeekPoint = keyframe.milliseconds;
                 this._reportSegmentMediaInfo(targetSegmentIndex);
@@ -219,6 +237,41 @@ class TransmuxingController {
         }
 
         this._enableStatisticsReporter();
+    }
+
+    _makeGenerationAwareCallback(callback, ioGeneration) {
+        return (data, byteStart) => {
+            const previousIOGeneration = this._activeIOGeneration;
+            this._activeIOGeneration = ioGeneration;
+            try {
+                if (ioGeneration !== this._currentIOGeneration) {
+                    // A seek or segment switch replaced this loader callback.
+                    return 0;
+                }
+                return callback(data, byteStart);
+            } finally {
+                this._activeIOGeneration = previousIOGeneration;
+            }
+        };
+    }
+
+    _bindDemuxerDataSource(ioctl, ioGeneration = this._currentIOGeneration) {
+        if (!this._demuxer) {
+            return;
+        }
+
+        this._demuxer.bindDataSource(ioctl);
+        ioctl.onDataArrival = this._makeGenerationAwareCallback(ioctl.onDataArrival, ioGeneration);
+    }
+
+    _resetDemuxerParseState() {
+        if (this._demuxer && typeof this._demuxer.resetParseState === 'function') {
+            this._demuxer.resetParseState();
+        }
+    }
+
+    _isCurrentSubtitleIOGeneration() {
+        return this._activeIOGeneration === 0 || this._activeIOGeneration === this._currentIOGeneration;
     }
 
     _searchSegmentIndexContains(milliseconds) {
@@ -234,12 +287,12 @@ class TransmuxingController {
         return idx;
     }
 
-    _onInitChunkArrival(data, byteStart) {
+    _onInitChunkArrival(data, byteStart, ioGeneration) {
         let consumed = 0;
 
         if (byteStart > 0) {
             // IOController seeked immediately after opened, byteStart > 0 callback may received
-            this._demuxer.bindDataSource(this._ioctl);
+            this._bindDemuxerDataSource(this._ioctl, ioGeneration);
             this._demuxer.timestampBase = this._mediaDataSource.segments[this._currentSegmentIndex].timestampBase;
 
             consumed = this._demuxer.parseChunks(data, byteStart);
@@ -252,6 +305,7 @@ class TransmuxingController {
             if (probeData.match) {
                 // Hit as FLV
                 this._setupFLVDemuxerRemuxer(probeData);
+                this._bindDemuxerDataSource(this._ioctl, ioGeneration);
                 consumed = this._demuxer.parseChunks(data, byteStart);
             }
 
@@ -261,6 +315,7 @@ class TransmuxingController {
                 if (probeData.match) {
                     // Hit as MPEG-TS
                     this._setupTSDemuxerRemuxer(probeData);
+                    this._bindDemuxerDataSource(this._ioctl, ioGeneration);
                     consumed = this._demuxer.parseChunks(data, byteStart);
                 }
             }
@@ -306,9 +361,7 @@ class TransmuxingController {
         this._demuxer.onScriptDataArrived = this._onScriptDataArrived.bind(this);
         this._demuxer.onSeiArrived = this._onSEI.bind(this);
 
-        this._remuxer.bindDataSource(this._demuxer
-                        .bindDataSource(this._ioctl
-        ));
+        this._remuxer.bindDataSource(this._demuxer);
 
         this._remuxer.onInitSegment = this._onRemuxerInitSegmentArrival.bind(this);
         this._remuxer.onMediaSegment = this._onRemuxerMediaSegmentArrival.bind(this);
@@ -335,7 +388,6 @@ class TransmuxingController {
         demuxer.onPESPrivateData = this._onPESPrivateData.bind(this);
 
         this._remuxer.bindDataSource(this._demuxer);
-        this._demuxer.bindDataSource(this._ioctl);
 
         this._remuxer.onInitSegment = this._onRemuxerInitSegmentArrival.bind(this);
         this._remuxer.onMediaSegment = this._onRemuxerMediaSegmentArrival.bind(this);
@@ -376,6 +428,8 @@ class TransmuxingController {
     }
 
     _onTimedID3Metadata(timed_id3_metadata) {
+        if (!this._isCurrentSubtitleIOGeneration()) { return; }
+
         const timestamp_base = this._remuxer.getTimestampBase();
         if (timestamp_base == undefined) { return; }
 
@@ -391,6 +445,8 @@ class TransmuxingController {
     }
 
     _onPGSSubtitle(pgs_data) {
+        if (!this._isCurrentSubtitleIOGeneration()) { return; }
+
         const timestamp_base = this._remuxer.getTimestampBase();
         if (timestamp_base == undefined) { return; }
 
@@ -474,6 +530,8 @@ class TransmuxingController {
     }
 
     _onPESPrivateData(private_data) {
+        if (!this._isCurrentSubtitleIOGeneration()) { return; }
+
         const timestamp_base = this._remuxer.getTimestampBase();
         if (timestamp_base == undefined) { return; }
 

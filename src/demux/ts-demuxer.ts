@@ -264,6 +264,11 @@ class TSDemuxer extends BaseDemuxer {
         this.media_info_ = new MediaInfo();
     }
 
+    public resetParseState() {
+        this.pes_slice_queues_ = {};
+        this.section_slice_queues_ = {};
+    }
+
     public parseChunks(chunk: ArrayBuffer, byte_start: number): number {
         if (!this.onError
                 || !this.onMediaInfo
